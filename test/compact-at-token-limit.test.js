@@ -344,3 +344,173 @@ test("malformed events never throw", async () => {
   }
   await hooks.event(undefined)
 })
+
+// ---------------------------------------------------------------- hold retry (v0.1.3)
+
+// Drives a session into the hold: two compactions that do not lower the context.
+async function driveIntoHold(hooks) {
+  await hooks.event({ event: step("ses_a", tokensOf(1000)) }) // request 1
+  await hooks.event({ event: compacted("ses_a") })
+  await hooks.event({ event: step("ses_a", tokensOf(1500)) }) // strike 1, request 2
+  await hooks.event({ event: compacted("ses_a") })
+  await hooks.event({ event: step("ses_a", tokensOf(1500)) }) // strike 2: held
+}
+
+test("resolveHoldRetry: defaults, overrides, junk falls back", async () => {
+  const { resolveHoldRetry } = await import("../src/index.js")
+  assert.deepEqual(resolveHoldRetry({}), { steps: 20, ms: 600000, maxFactor: 8 })
+  assert.deepEqual(resolveHoldRetry({ holdRetryAfterSteps: 5, holdRetryAfterMs: 0, holdRetryMaxFactor: 4 }), {
+    steps: 5,
+    ms: 0,
+    maxFactor: 4,
+  })
+  assert.deepEqual(resolveHoldRetry({ holdRetryAfterSteps: -1, holdRetryAfterMs: "x", holdRetryMaxFactor: 0 }), {
+    steps: 20,
+    ms: 600000,
+    maxFactor: 8,
+  })
+})
+
+test("the hold expires after holdRetryAfterSteps over-limit steps and retries once", async () => {
+  const { hooks, calls } = await boot({ limit: 1000, holdRetryAfterSteps: 3, holdRetryAfterMs: 0 })
+  await driveIntoHold(hooks)
+  assert.equal(calls.summarize.length, 2)
+  await hooks.event({ event: step("ses_a", tokensOf(1600)) }) // held step 1
+  await hooks.event({ event: step("ses_a", tokensOf(1700)) }) // held step 2
+  assert.equal(calls.summarize.length, 2)
+  await hooks.event({ event: step("ses_a", tokensOf(1800)) }) // held step 3: expires, retry
+  assert.equal(calls.summarize.length, 3)
+  const lines = calls.logs.map((l) => l.message)
+  assert.ok(lines.some((m) => /ses_a held -> retry \(3 steps since the hold\)/.test(m)), lines.join("\n"))
+  // Only one retry while it is pending.
+  await hooks.event({ event: step("ses_a", tokensOf(1900)) })
+  assert.equal(calls.summarize.length, 3)
+})
+
+test("the hold expires after holdRetryAfterMs (checked on a step and at session.idle)", async () => {
+  let clock = 1_000_000
+  const { hooks, calls } = await boot({ limit: 1000, holdRetryAfterSteps: 0, holdRetryAfterMs: 60000, now: () => clock })
+  await driveIntoHold(hooks)
+  await hooks.event({ event: idle("ses_a") })
+  assert.equal(calls.summarize.length, 2, "not expired yet")
+  clock += 60000
+  await hooks.event({ event: idle("ses_a") })
+  assert.equal(calls.summarize.length, 3, "idle after the window retries")
+  assert.ok(calls.logs.some((l) => /held -> retry \(1 min since the hold\)/.test(l.message)))
+
+  let clock2 = 0
+  const b = await boot({ limit: 1000, holdRetryAfterSteps: 0, holdRetryAfterMs: 60000, now: () => clock2 })
+  await driveIntoHold(b.hooks)
+  clock2 += 59999
+  await b.hooks.event({ event: step("ses_a", tokensOf(1600)) })
+  assert.equal(b.calls.summarize.length, 2)
+  clock2 += 1
+  await b.hooks.event({ event: step("ses_a", tokensOf(1600)) })
+  assert.equal(b.calls.summarize.length, 3, "a step after the window retries")
+})
+
+test("a failed retry holds again with the window doubled, capped at holdRetryMaxFactor", async () => {
+  const { hooks, calls } = await boot({ limit: 1000, holdRetryAfterSteps: 2, holdRetryAfterMs: 0, holdRetryMaxFactor: 4 })
+  await driveIntoHold(hooks)
+  const overSteps = async (n) => {
+    for (let i = 0; i < n; i += 1) await hooks.event({ event: step("ses_a", tokensOf(1600)) })
+  }
+  const failRetry = async () => {
+    await hooks.event({ event: compacted("ses_a") })
+    await hooks.event({ event: step("ses_a", tokensOf(1500)) }) // still over right after: re-hold
+  }
+  await overSteps(2) // window 2: retry
+  assert.equal(calls.summarize.length, 3)
+  await failRetry() // window now 4
+  assert.ok(calls.logs.some((l) => /held -> retry failed .*retrying after 4 steps/.test(l.message)))
+  await overSteps(3)
+  assert.equal(calls.summarize.length, 3, "doubled window not reached")
+  await overSteps(1)
+  assert.equal(calls.summarize.length, 4, "retry after 4 steps")
+  await failRetry() // window 8 -> capped at 2*4 = 8
+  await overSteps(7)
+  assert.equal(calls.summarize.length, 4)
+  await overSteps(1)
+  assert.equal(calls.summarize.length, 5)
+  await failRetry() // cap: stays 8
+  assert.ok(calls.logs.filter((l) => /retrying after 8 steps/.test(l.message)).length >= 2)
+  await overSteps(8)
+  assert.equal(calls.summarize.length, 6)
+})
+
+test("a retry request that never lands also re-holds with backoff", async () => {
+  const { hooks, calls } = await boot({ limit: 1000, holdRetryAfterSteps: 2, holdRetryAfterMs: 0 })
+  await driveIntoHold(hooks)
+  await hooks.event({ event: step("ses_a", tokensOf(1600)) })
+  await hooks.event({ event: step("ses_a", tokensOf(1600)) }) // retry sent
+  assert.equal(calls.summarize.length, 3)
+  for (let i = 0; i < 3; i += 1) await hooks.event({ event: step("ses_a", tokensOf(1600)) }) // no compaction
+  assert.ok(calls.logs.some((l) => /held -> retry failed \(request did not land/.test(l.message)))
+  assert.equal(calls.summarize.length, 3, "held again, not resent at once")
+  for (let i = 0; i < 4; i += 1) await hooks.event({ event: step("ses_a", tokensOf(1600)) })
+  assert.equal(calls.summarize.length, 4, "retries after the doubled window")
+})
+
+test("a successful retry clears the hold and resets the backoff", async () => {
+  const { hooks, calls } = await boot({ limit: 1000, holdRetryAfterSteps: 2, holdRetryAfterMs: 0 })
+  await driveIntoHold(hooks)
+  await hooks.event({ event: step("ses_a", tokensOf(1600)) })
+  await hooks.event({ event: step("ses_a", tokensOf(1600)) }) // retry
+  await hooks.event({ event: compacted("ses_a") })
+  await hooks.event({ event: step("ses_a", tokensOf(400)) }) // worked
+  assert.ok(calls.logs.some((l) => /held -> retry worked/.test(l.message)))
+  // Not held: the next crossing forces straight away.
+  await hooks.event({ event: step("ses_a", tokensOf(1200)) })
+  assert.equal(calls.summarize.length, 4)
+})
+
+test("holdRetryAfterSteps 0 and holdRetryAfterMs 0 keep the v0.1.2 permanent hold", async () => {
+  const { hooks, calls } = await boot({ limit: 1000, holdRetryAfterSteps: 0, holdRetryAfterMs: 0 })
+  await driveIntoHold(hooks)
+  for (let i = 0; i < 50; i += 1) await hooks.event({ event: step("ses_a", tokensOf(1600)) })
+  await hooks.event({ event: idle("ses_a") })
+  assert.equal(calls.summarize.length, 2)
+})
+
+test("compactions the host ignores lead to a hold that later retries and clears", async () => {
+  // Two compactions land but the context does not drop (the host ignored the
+  // summaries), so forcing holds; the hold expires and one retry is sent.
+  const { hooks, calls } = await boot({ limit: 1000, holdRetryAfterSteps: 3, holdRetryAfterMs: 0 })
+  await hooks.event({ event: step("ses_a", tokensOf(1000)) }) // request 1
+  await hooks.event({ event: compacted("ses_a") })
+  await hooks.event({ event: step("ses_a", tokensOf(1300)) }) // strike 1, request 2
+  await hooks.event({ event: compacted("ses_a") })
+  await hooks.event({ event: step("ses_a", tokensOf(1400)) }) // strike 2: held
+  assert.equal(calls.summarize.length, 2)
+  for (let i = 0; i < 3; i += 1) await hooks.event({ event: step("ses_a", tokensOf(1500 + i)) })
+  assert.equal(calls.summarize.length, 3, "held -> retry instead of a permanent hold")
+  // This time the summary is kept and the context drops.
+  await hooks.event({ event: compacted("ses_a") })
+  await hooks.event({ event: step("ses_a", tokensOf(300)) })
+  assert.ok(calls.logs.some((l) => /held -> retry worked/.test(l.message)))
+})
+
+test("an unsolicited host compaction during a hold still counts the held step and expires the hold", async () => {
+  const { hooks, calls } = await boot({ limit: 1000, holdRetryAfterSteps: 1, holdRetryAfterMs: 0 })
+  await driveIntoHold(hooks)
+  assert.equal(calls.summarize.length, 2)
+  await hooks.event({ event: compacted("ses_a") }) // the host compacts on its own
+  await hooks.event({ event: step("ses_a", tokensOf(1600)) }) // over the limit: held step 1
+  assert.ok(calls.logs.some((l) => /held -> retry \(1 steps since the hold\)/.test(l.message)))
+  assert.equal(calls.summarize.length, 3, "hold ends after 1 held step")
+})
+
+test("repeated unsolicited host compactions during a hold end it at the configured count", async () => {
+  const { hooks, calls } = await boot({ limit: 1000, holdRetryAfterSteps: 3, holdRetryAfterMs: 0 })
+  await driveIntoHold(hooks)
+  for (let i = 0; i < 2; i += 1) {
+    await hooks.event({ event: compacted("ses_a") })
+    await hooks.event({ event: step("ses_a", tokensOf(1600 + i)) })
+  }
+  assert.equal(calls.summarize.length, 2, "still held after 2 of 3 held steps")
+  assert.ok(!calls.logs.some((l) => /held -> retry \(/.test(l.message)))
+  await hooks.event({ event: compacted("ses_a") })
+  await hooks.event({ event: step("ses_a", tokensOf(1700)) })
+  assert.ok(calls.logs.some((l) => /held -> retry \(3 steps since the hold\)/.test(l.message)))
+  assert.equal(calls.summarize.length, 3, "hold ends at exactly 3 held steps")
+})

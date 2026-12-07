@@ -45,6 +45,22 @@ OPENCODE_COMPACT_AT_TOKENS=150k opencode
 
 Both accept a whole number (`150000`) or a `k`/`m` suffix (`150k`, `1.5m`).
 
+**Hold retry options** (plugin options only, whole numbers):
+
+| option | default | meaning |
+| --- | --- | --- |
+| `holdRetryAfterSteps` | `20` | over-limit steps before a hold expires; `0` turns this trigger off |
+| `holdRetryAfterMs` | `600000` | time before a hold expires; `0` turns this trigger off |
+| `holdRetryMaxFactor` | `8` | cap on the backoff (the window doubles after each failed retry) |
+
+```json
+{
+  "plugin": [["opencode-compact-at-token-limit", { "limit": 150000, "holdRetryAfterSteps": 10, "holdRetryAfterMs": 300000 }]]
+}
+```
+
+Set both `holdRetryAfterSteps` and `holdRetryAfterMs` to `0` for the v0.1.2 behavior (a hold lasts until a step is under the limit). An invalid value falls back to the default.
+
 **Precedence:** plugin option `limit`, then `OPENCODE_COMPACT_AT_TOKENS`, then `200000`. If a value can't be parsed (a typo, a negative number), it is skipped and the next source is used. A typo never turns the plugin off, only an explicit `0` does.
 
 ## How it works
@@ -59,7 +75,8 @@ Guards:
 
 - **One request at a time** per session.
 - **Retries:** if 3 more steps finish with no compaction, the request counts as failed and a new one is sent. A request the host rejects right away also counts as failed. After 3 failures, it stops forcing until the next compaction.
-- **No compaction loops:** if the first step after 2 compactions in a row is still over the limit, compacting isn't helping (the limit is below what a summary needs). It holds until a step comes in under the limit.
+- **No compaction loops:** if the first step after 2 compactions in a row is still over the limit, compacting isn't helping (the limit is below what a summary needs). It holds until a step comes in under the limit, or until the hold expires (see below).
+- **Hold expiry:** a hold is not permanent. After `holdRetryAfterSteps` over-limit steps (default 20) or `holdRetryAfterMs` (default 600000, 10 min), whichever comes first, it logs `held -> retry` and sends one compaction. The time check also runs at `session.idle`. If the retry brings the context under the limit, the hold clears (`held -> retry worked`). If not, it holds again with the window doubled, up to `holdRetryMaxFactor` (default 8) times the base window.
 - **No double compaction:** if OpenCode's own overflow check is active for the model (`limit.context > 0`), the first step over the limit is left to OpenCode. If the next step is still over, the plugin forces.
 - **Idle backstop:** if a turn ends over the limit and no request was sent, it requests one when the session goes idle.
 
