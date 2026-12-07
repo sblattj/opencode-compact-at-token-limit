@@ -295,7 +295,106 @@ export const ContextCapPlugin = async (input = {}, options = {}) => {
   return { event }
 }
 
+const V2_EVENTS = [
+  "session.step.started",
+  "session.step.ended",
+  "session.compaction.ended",
+  "session.compaction.failed",
+  "session.execution.succeeded",
+  "session.deleted",
+]
+
+/**
+ * OpenCode 2 entry. The limit logic above is unchanged: this maps the v2 events to the
+ * v1 ones it reads, and its three client calls to the v2 context.
+ *
+ *   session.step.started + session.step.ended  -> message.updated (only `started` has the model)
+ *   session.compaction.ended                   -> session.compacted
+ *   session.compaction.failed                  -> the pending summarize call fails
+ *   session.execution.succeeded                -> session.idle
+ *
+ * ctx.session.compact answers when the request is queued, not when the summary exists,
+ * so its call stays open until a failure event arrives. OpenCode 2 gives plugins no app
+ * log, so nothing is logged there.
+ */
+export async function setupV2(ctx) {
+  const waiting = new Map() // sessionID -> fail the open compaction call
+  const models = new Map() // sessionID -> model of the step that is running
+  const client = {
+    session: {
+      summarize: ({ path }) =>
+        new Promise((_, reject) => {
+          waiting.set(path.id, reject)
+          Promise.resolve(ctx.session.compact({ sessionID: path.id })).catch(reject)
+        }),
+    },
+    config: {
+      providers: async () => {
+        const response = await ctx.model.list()
+        const providers = new Map()
+        for (const model of Array.isArray(response) ? response : (response?.data ?? [])) {
+          if (!providers.has(model.providerID)) providers.set(model.providerID, { id: model.providerID, models: {} })
+          // A model can report only an input limit; the host compacts on either one.
+          const context = model.limit?.context || model.limit?.input || 0
+          providers.get(model.providerID).models[model.id] = { limit: { context } }
+        }
+        return { providers: [...providers.values()] }
+      },
+    },
+  }
+  const hooks = await ContextCapPlugin({ client }, ctx.options ?? {})
+  const send = (type, properties) => hooks.event({ event: { type, properties } })
+
+  const handle = async ({ type, data }) => {
+    const sessionID = data?.sessionID
+    if (!sessionID) return
+    if (type === "session.step.started") {
+      models.set(sessionID, data.model)
+    } else if (type === "session.step.ended") {
+      const model = models.get(sessionID)
+      await send("message.updated", {
+        info: {
+          id: data.assistantMessageID,
+          sessionID,
+          role: "assistant",
+          finish: data.finish,
+          providerID: model?.providerID,
+          modelID: model?.id,
+          tokens: data.tokens,
+        },
+      })
+    } else if (type === "session.compaction.ended") {
+      waiting.delete(sessionID)
+      await send("session.compacted", { sessionID })
+    } else if (type === "session.compaction.failed") {
+      waiting.get(sessionID)?.(new Error(data.error?.message ?? "compaction failed"))
+      waiting.delete(sessionID)
+    } else if (type === "session.execution.succeeded") {
+      await send("session.idle", { sessionID })
+    } else if (type === "session.deleted") {
+      waiting.delete(sessionID)
+      models.delete(sessionID)
+      await send("session.deleted", { sessionID })
+    }
+  }
+
+  const stop = new AbortController()
+  const reading = (async () => {
+    try {
+      for await (const event of ctx.event.subscribe({ signal: stop.signal, types: V2_EVENTS })) await handle(event)
+    } catch (error) {
+      if (!stop.signal.aborted) console.error(`${PLUGIN_ID}: event stream ended: ${error?.message || error}`)
+    }
+  })()
+  return async () => {
+    stop.abort()
+    await reading
+  }
+}
+
+// OpenCode 1 calls `server`, OpenCode 2 calls `setup`.
 export default {
   id: PLUGIN_ID,
   server: ContextCapPlugin,
+  setup: setupV2,
 }
