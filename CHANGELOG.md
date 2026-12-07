@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Added: OpenCode 2 support. The plugin had only the OpenCode 1 `server` entry, so OpenCode 2 refused to load it ("Plugin must export a default definition with an id and an effect or setup"). It now has a `setup` entry too, and the limit, the guards and the options are the same on both. OpenCode 1 behavior is unchanged.
+- Added: `npm run smoke:live:2`, a live A/B smoke on OpenCode 2.
+
 ## 0.1.2 - 2026-11-22
 
 - Fixed: one compaction per crossing. On a model with `limit.context` 0, `session.idle` could arrive while a finished step was still asking the host about the model, and both paths sent `session.summarize`, so every crossing compacted twice. Seen live on OpenCode 1.19.0 (two `forcing compaction` lines 11 ms apart, two summary messages); now one.

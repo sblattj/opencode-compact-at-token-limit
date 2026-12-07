@@ -53,7 +53,8 @@ The mechanism comes from the forced compaction in [opencode-goal-pro-max-complet
 
 1. On every finished assistant step, it reads the context that step ran with: `tokens.total` if the host reports it, else `input + output + reasoning + cache.read + cache.write`.
 2. When that is at or over the limit, it calls `session.summarize` (`POST /session/{id}/summarize`) with the step's provider and model. The host answers only when the whole run ends, so the call is never awaited.
-3. OpenCode's `session.compacted` event is the only proof a compaction happened. It clears the pending request.
+   On OpenCode 2 the call is `ctx.session.compact`, which queues the compaction for the next step.
+3. OpenCode's `session.compacted` event (`session.compaction.ended` on OpenCode 2) is the only proof a compaction happened. It clears the pending request.
 
 Guards:
 
@@ -69,13 +70,16 @@ Each step is logged at `info` through OpenCode's app log (service `opencode-comp
 
 - **Running it with the goal plugin:** opencode-goal-pro-max-complete-plugin has the same forcing built in (`--compact-at`, default 200k), but only while a goal runs. If you use both, set the goal plugin's `compactAtTokens` to `0` or use the same limit in both. They don't coordinate, so two different limits can mean two compaction requests.
 - If the host rejects a forced compaction, the plugin does not delete the leftover compaction message. The goal plugin does. OpenCode retries that message on the next prompt.
-- Works with the OpenCode v1 plugin API (`server` entry). Tested live on OpenCode 1.19.0.
+- Works on OpenCode 1 (`server` entry) and OpenCode 2 (`setup` entry). Tested live on 1.18.30, 1.19.0 and 2.2.5.
+- **OpenCode 2 compacts by itself** at the model's context window minus `compaction.reserved`, when it knows the window. If that is lower than your limit, OpenCode gets there first and this plugin does nothing. It still matters for a model with no known window, or when you want a lower cap.
+- On OpenCode 2 the plugin writes no step log, because plugins have no app log there. Watch the `session.compaction.started` event instead: `manual` is a plugin or user request, `auto` is OpenCode's own.
 
 ## Development
 
 ```sh
 npm test            # unit tests (node:test, no dependencies)
-npm run smoke:live  # real opencode A/B run against a mock model; needs ~/.opencode/bin/opencode
+npm run smoke:live    # OpenCode 1: real A/B run against a mock model; needs ~/.opencode/bin/opencode 1.19.0
+npm run smoke:live:2  # OpenCode 2: the same idea; OPENCODE_BIN=<path> picks the binary
 ```
 
 The live smoke runs two isolated `opencode serve` arms on the same scripted conversation. With a small limit, a compaction must happen. In the control arm the limit is above all usage, and no compaction may happen.

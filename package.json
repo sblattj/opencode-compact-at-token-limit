@@ -11,7 +11,8 @@
   "files": ["src", "README.md", "LICENSE", "CHANGELOG.md"],
   "scripts": {
     "test": "node --test test/*.test.js",
-    "smoke:live": "node scripts/smoke-live-compaction.mjs"
+    "smoke:live": "node scripts/smoke-live-compaction.mjs",
+    "smoke:live:2": "node scripts/smoke-live-opencode-2.mjs"
   },
   "keywords": ["opencode", "opencode-plugin", "compaction", "context", "tokens"],
   "license": "MIT",
